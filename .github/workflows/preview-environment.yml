@@ -1,0 +1,104 @@
+name: Preview Environment
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+env:
+  NAMESPACE_PREFIX: preview
+  CLUSTER: dev-cluster
+
+jobs:
+  create-preview:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE }}
+          aws-region: us-east-1
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v3
+
+      - name: Login to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push preview image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: pr-${{ github.event.number }}-${{ github.sha }}
+        run: |
+          docker build -t $REGISTRY/${{ github.repository }}:$IMAGE_TAG .
+          docker push $REGISTRY/${{ github.repository }}:$IMAGE_TAG
+          echo "IMAGE=$REGISTRY/${{ github.repository }}:$IMAGE_TAG" >> $GITHUB_ENV
+
+      - name: Deploy preview environment
+        env:
+          PR_NUM: ${{ github.event.number }}
+          NAMESPACE: preview-pr-${{ github.event.number }}
+        run: |
+          # Create namespace
+          kubectl create namespace $NAMESPACE --dry-run=client -o yaml | kubectl apply -f -
+          kubectl label namespace $NAMESPACE preview=true pr=$PR_NUM --overwrite
+
+          # Deploy via Helm
+          helm upgrade --install \
+            preview-$PR_NUM \
+            ./helm/app \
+            --namespace $NAMESPACE \
+            --set image.tag=pr-$PR_NUM-${{ github.sha }} \
+            --set ingress.host=pr-$PR_NUM.preview.example.com \
+            --set replicaCount=1 \
+            --set resources.requests.cpu=50m \
+            --set resources.requests.memory=64Mi \
+            --wait --timeout=5m
+
+      - name: Get preview URL
+        id: preview-url
+        run: |
+          URL="https://pr-${{ github.event.number }}.preview.example.com"
+          echo "url=$URL" >> $GITHUB_OUTPUT
+
+      - name: Comment PR with preview URL
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const url = '${{ steps.preview-url.outputs.url }}';
+            const body = `## Preview Environment\n\n` +
+              `Your changes are deployed to: **[${url}](${url})**\n\n` +
+              `| Resource | Status |\n|---|---|\n` +
+              `| Environment | Running |\n` +
+              `| Image | \`pr-${{ github.event.number }}-${{ github.sha }}\` |\n\n` +
+              `_Preview will be destroyed when this PR is closed._`;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
+
+  destroy-preview:
+    if: github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE }}
+          aws-region: us-east-1
+
+      - name: Destroy preview environment
+        run: |
+          helm uninstall preview-${{ github.event.number }} \
+            --namespace preview-pr-${{ github.event.number }} || true
+          kubectl delete namespace preview-pr-${{ github.event.number }} || true
+          echo "Preview environment for PR #${{ github.event.number }} destroyed"
